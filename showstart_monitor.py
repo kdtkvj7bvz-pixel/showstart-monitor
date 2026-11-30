@@ -101,7 +101,10 @@ ARTISTS = [
 ]
 
 # 状态文件（记录已见过的演出，用于去重）
-STATE_FILE = os.environ.get("SHOWSTART_STATE_FILE", "showstart_state.json")
+# 采用「一行一条演出ID」的文本格式：多进程/多任务并发提交时 git 可以按行合并（union merge），
+# 不会像 JSON 那样产生冲突导致状态丢失（状态丢失会引发重复提醒）。
+STATE_FILE = os.environ.get("SHOWSTART_STATE_FILE", "showstart_state.txt")
+LEGACY_STATE_FILE = os.environ.get("SHOWSTART_LEGACY_STATE_FILE", "showstart_state.json")
 
 # 钉钉机器人凭据（从环境变量读取，不要把密钥硬编码）
 DING_WEBHOOK = os.environ.get("DING_WEBHOOK", "")
@@ -185,20 +188,40 @@ def ding_send_markdown(text: str, title: str = "秀动新演出提醒") -> str:
 
 
 def load_state():
-    """返回状态 dict；文件缺失或损坏返回 None（调用方按首次运行处理，不会误推送）"""
-    try:
-        if os.path.exists(STATE_FILE):
+    """读取「已见过演出」集合，返回 set；
+    返回 None 表示需要重建基线（本轮不推送，避免误报轰炸）。"""
+    if os.path.exists(STATE_FILE):
+        try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-    except Exception:
-        print("警告：状态文件损坏，将按首次运行重建基线（不会误推送）")
-        return None
+                ids = {ln.strip() for ln in f.read().splitlines() if ln.strip()}
+            if ids:
+                return ids
+            print("警告：状态文件为空，将重建基线（本轮不推送）")
+            return None
+        except Exception as ex:
+            print("警告：状态文件读取失败，将重建基线（本轮不推送）:", ex)
+            return None
+
+    # 兼容迁移：旧版本使用 showstart_state.json
+    if os.path.exists(LEGACY_STATE_FILE):
+        try:
+            with open(LEGACY_STATE_FILE, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            ids = set(data.get("seen", []))
+            if ids:
+                print(f"已从旧状态文件迁移 {len(ids)} 条记录")
+                return ids
+        except Exception as ex:
+            print("警告：旧状态文件无法读取，将重建基线（本轮不推送）:", ex)
     return None
 
 
-def save_state(state: dict):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+def save_state(seen):
+    """写入状态（原子替换）。一行一条，便于 git 按行合并，避免并发冲突"""
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(sorted(seen)) + ("\n" if seen else ""))
+    os.replace(tmp, STATE_FILE)
 
 
 def beijing_now() -> str:
@@ -243,9 +266,9 @@ def fetch_artist(name: str, aid: str):
 
 # ---------------- 主流程 ----------------
 def main():
-    state = load_state()
-    first_run = state is None
-    seen = set(state["seen"]) if state else set()
+    seen_state = load_state()
+    first_run = seen_state is None
+    seen = seen_state if seen_state is not None else set()
 
     all_records = []   # (name, e)
     new_events = []    # (name, e)
@@ -265,11 +288,10 @@ def main():
                 if key not in seen:
                     new_events.append((name, e))
 
-    # 更新去重集合并持久化（state 为 None 时（首次/损坏）直接重建）
+    # 更新去重集合并持久化（首次/状态损坏时直接重建基线）
     for name, e in all_records:
         seen.add(f"{name}|{e['id']}")
-    state = {"seen": sorted(seen)}
-    save_state(state)
+    save_state(seen)
 
     if first_run:
         print(f"首次运行，仅建立基线（共记录 {len(all_records)} 场演出），不推送。")

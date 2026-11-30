@@ -1,0 +1,2 @@
+# 状态文件一行一条演出ID，用 union 合并：并发提交时按行取并集，永不冲突、不丢状态
+showstart_state.txt merge=union

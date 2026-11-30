@@ -4,49 +4,149 @@ permissions:
   contents: write
   actions: write
 
+# cancel-in-progress: false —— 交接时新旧任务可短暂并存，避免出现「空窗期」
 concurrency:
   group: showstart-monitor
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 on:
   schedule:
-    # 每 5 分钟运行一次（兜底；主驱动是工作流末尾的“自触发下一轮”）
-    - cron: '*/5 * * * *'
-  workflow_dispatch: # 允许在 Actions 页面手动触发，用于首次测试
+    # 兜底：每 10 分钟一次（正常情况由长任务自己接力，定时仅在接力彻底断掉时才需要）
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+env:
+  # 长任务运行多久后把下一棒交接出去（秒）；交接失败会自动重试并继续自己跑
+  HANDOFF_AFTER_SECONDS: 420
+  # 单元任务硬上限（秒），到点无论交接结果都收尾
+  HARD_END_SECONDS: 900
+  # 每轮检测间隔（秒）
+  CHECK_INTERVAL: 20
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
-      - name: Checkout 代码（含上次演出状态 showstart_state.json）
+      - name: Checkout 代码与状态文件
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: 运行监控脚本（抓取->对比->钉钉推送）
+      - name: 判断本轮是否该跑（避免重复占用）
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MY_RUN_ID: ${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'PY'
+          import json, os, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tok = os.environ["GH_TOKEN"]
+          my_id = os.environ["MY_RUN_ID"]
+          event = os.environ.get("EVENT_NAME", "")
+
+          def out(v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write("run=%s\n" % v)
+
+          try:
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/%s/actions/runs?status=in_progress&per_page=30" % repo,
+                  headers={"Authorization": "Bearer %s" % tok,
+                           "Accept": "application/vnd.github+json"})
+              data = json.load(urllib.request.urlopen(req, timeout=20))
+              others = [r for r in data.get("workflow_runs", []) if str(r.get("id")) != my_id]
+          except Exception as ex:
+              print("守卫检查失败（按需要运行处理）:", ex)
+              others = []
+
+          print("其他在运行的任务数:", len(others))
+
+          if event == "schedule" and others:
+              print("已有任务在循环，本轮定时兜底跳过")
+              out("0")
+          elif len(others) >= 2:
+              print("已有 2 个以上任务在跑，本轮跳过")
+              out("0")
+          else:
+              out("1")
+          PY
+
+      - name: 循环检测（约 30 秒一轮，到点交接下一棒）
+        if: steps.guard.outputs.run == '1'
         env:
           DING_WEBHOOK: ${{ secrets.DING_WEBHOOK }}
           DING_SECRET: ${{ secrets.DING_SECRET }}
-        run: python showstart_monitor.py
-
-      - name: 把更新后的演出状态提交回仓库（保证下次去重）
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -u
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add showstart_state.json
-          git commit -m "chore: update showstart monitor state" || echo "状态无变化，无需提交"
-          git pull --rebase origin main || true
-          git push
 
-      - name: 触发下一轮检查（自驱动，约 30 秒一轮，不受 GitHub 定时延迟影响）
-        # 无论前面步骤成败都触发下一轮，避免 push 失败导致监控链断裂
-        if: always()
-        run: |
-          curl -s -X POST \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/kdtkvj7bvz-pixel/showstart-monitor/actions/workflows/monitor.yml/dispatches \
-            -d '{"ref":"main"}' || echo "自触发失败，等待下个定时兜底"
+          START=$SECONDS
+          HANDOFF_AT=${HANDOFF_AFTER_SECONDS:-3000}
+          HARD_END=${HARD_END_SECONDS:-3900}
+          INTERVAL=${CHECK_INTERVAL:-20}
+
+          # 保存状态：本地提交 -> 拉取合并（状态文件按行 union 合并，不会冲突）-> 推送，失败重试
+          push_state() {
+            echo "$(date -u +%Y-%m-%d-%H)" > heartbeat.txt
+            git add showstart_state.txt heartbeat.txt >/dev/null 2>&1 || true
+            git commit -q -m "chore: update showstart state $(date -u +%H:%M)" >/dev/null 2>&1 || true
+            local t
+            for t in 1 2 3 4; do
+              git pull -q --rebase origin main >/dev/null 2>&1 || { git rebase --abort >/dev/null 2>&1 || true; }
+              if git push -q origin HEAD:main >/dev/null 2>&1; then return 0; fi
+              sleep 3
+            done
+            echo "!! 状态推送失败，下一轮重试（不影响本轮提醒）"
+            return 1
+          }
+
+          # 交接：派发下一棒，失败自动重试（不再一次失败就干等定时）
+          handoff() {
+            local i code
+            for i in 1 2 3 4 5 6; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/dispatches" \
+                -d '{"ref":"main"}')
+              echo "交接下一棒 第 ${i} 次: HTTP ${code}"
+              if [ "${code}" = "204" ]; then return 0; fi
+              sleep 20
+            done
+            return 1
+          }
+
+          while true; do
+            timeout 150 python showstart_monitor.py || echo "本轮检测异常退出（继续下一轮）"
+            push_state
+            EL=$((SECONDS-START))
+            echo "== 已运行 ${EL}s（交接点 ${HANDOFF_AT}s / 硬上限 ${HARD_END}s）=="
+
+            if [ "${EL}" -ge "${HANDOFF_AT}" ]; then
+              if handoff; then
+                echo "下一棒已派发，本任务退出交接"
+                break
+              fi
+              echo "交接失败：继续由本任务检测，3 分钟后重试交接"
+              HANDOFF_AT=$((EL + 180))
+            fi
+
+            if [ "${EL}" -ge "${HARD_END}" ]; then
+              echo "到达硬上限，收尾"
+              handoff || echo "最终交接失败，等待定时兜底"
+              break
+            fi
+
+            sleep "${INTERVAL}"
+          done
