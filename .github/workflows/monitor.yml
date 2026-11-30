@@ -16,10 +16,10 @@ on:
   workflow_dispatch:
 
 env:
-  # 长任务运行多久后把下一棒交接出去（秒）；交接失败会自动重试并继续自己跑
-  HANDOFF_AFTER_SECONDS: 420
+  # 生产值：运行 50 分钟后交棒，失败重试并继续自己跑
+  HANDOFF_AFTER_SECONDS: 3000
   # 单元任务硬上限（秒），到点无论交接结果都收尾
-  HARD_END_SECONDS: 900
+  HARD_END_SECONDS: 3900
   # 每轮检测间隔（秒）
   CHECK_INTERVAL: 20
 
