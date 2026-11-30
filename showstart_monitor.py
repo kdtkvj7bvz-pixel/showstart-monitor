@@ -224,6 +224,37 @@ def save_state(seen):
     os.replace(tmp, STATE_FILE)
 
 
+ALERT_FLAG = os.environ.get("SHOWSTART_ALERT_FLAG", ".showstart_alert_flag")
+
+
+def alert_once(reason: str, text: str) -> None:
+    """异常告警：同一个任务周期内只推一次（用工作目录里的标记文件控制），避免网站长时间故障时刷屏。
+    标记文件不纳入 git（工作流只 add 状态文件与 heartbeat），任务结束自动消失。"""
+    if os.path.exists(ALERT_FLAG):
+        print("本任务周期内已告警过，跳过重复告警")
+        return
+    try:
+        resp = ding_send_markdown(text, title="秀动监控异常")
+        print("监控异常告警推送结果:", resp)
+    except Exception as ex:
+        print("监控异常告警推送失败:", ex)
+    try:
+        with open(ALERT_FLAG, "w", encoding="utf-8") as f:
+            f.write(reason[:200])
+    except Exception:
+        pass
+
+
+def clear_alert_flag() -> None:
+    """抓取恢复正常后清除告警标记，下一次故障才能再告警一次"""
+    if os.path.exists(ALERT_FLAG):
+        try:
+            os.remove(ALERT_FLAG)
+            print("抓取已恢复正常，解除告警标记")
+        except Exception:
+            pass
+
+
 def beijing_now() -> str:
     """当前北京时间，精确到秒（GitHub runner 时区为 UTC，统一转 +8）"""
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
@@ -287,6 +318,38 @@ def main():
                 key = f"{name}|{e['id']}"
                 if key not in seen:
                     new_events.append((name, e))
+
+    total = len(ARTISTS)
+    fail_count = len(errors)
+    ok_count = total - fail_count
+    all_failed = total > 0 and fail_count >= total
+    # 页面能打开但一场都没解析出来：多半是秀动改版导致解析规则失效，也必须告警
+    structural_break = ok_count > 0 and not all_records
+
+    if all_failed or structural_break:
+        if all_failed:
+            reason = "全部 %d 位艺人页面抓取失败（可能是秀动改版/反爬/网络异常）" % total
+        else:
+            reason = "%d 个页面抓取成功，但合计解析出 0 场演出（页面结构可能已变化）" % ok_count
+        alert_text = "\n".join([
+            "## ⚠️ 秀动监控异常",
+            "",
+            "**时间：%s**" % beijing_now(),
+            "",
+            reason,
+            "",
+            "监控任务没有停止，仍在每 30 秒重试；恢复后新演出提醒会照常推送。",
+            "如果长时间不恢复，请检查秀动网页是否改版（解析规则需要更新）。",
+            "",
+            "（同一轮任务内最多告警一次，避免刷屏）",
+        ])
+        if errors:
+            alert_text += "\n\n失败示例：%s" % errors[0][:200]
+        alert_once(reason, alert_text)
+        print("本轮异常：%s，跳过状态写入（避免把已有状态清空）" % reason)
+        return 0
+
+    clear_alert_flag()
 
     # 更新去重集合并持久化（首次/状态损坏时直接重建基线）
     for name, e in all_records:
